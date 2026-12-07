@@ -1,0 +1,8 @@
+# Per-run driver source copies, builds and logs from setup-*/unset-* scripts
+runs/
+# Built or copied AMDGPU driver files and patched source trees (kept on disk, not in git)
+*.ko
+*.ko.zst
+stock-modules/
+v2-source/
+*.log
