@@ -1,5 +1,7 @@
 # Helpers shared by setup-partition-common.sh and unset-partition-common.sh.
 # Sourced only; expects compute_mode (CPX or QPX) and index (0-7) to be set.
+# Optional from the wrapper: label (script/run-folder name, default the compute
+# mode) and mask_modes=1 (setup only: show the GPU's modes as N/A to non-root).
 set -Eeuo pipefail
 shopt -s nullglob
 export LC_ALL=C
@@ -19,6 +21,8 @@ case ${compute_mode:-} in
     QPX) parts_per_gpu=4 ;;
     *) echo 'Run one of the setup-*/unset-* wrappers, not this file.' >&2; exit 2 ;;
 esac
+label=${label:-${compute_mode,,}}
+mask_modes=${mask_modes:-0}
 
 # Physical GPUs in PCI-address order (the glob sorts under LC_ALL=C).
 init_target() {
@@ -59,6 +63,14 @@ preflight_common() {
 }
 
 patched_loaded() { [[ -r /sys/module/amdgpu/parameters/nps_test_bdf ]]; }
+mask_loaded() {
+    [[ -r /sys/module/amdgpu/parameters/nps_test_mask_modes &&
+       $(< /sys/module/amdgpu/parameters/nps_test_mask_modes) == Y ]]
+}
+# True if the loaded driver's mode masking is what this script wants.
+mask_matches() {
+    if (( mask_modes )); then mask_loaded; else ! mask_loaded; fi
+}
 configured_driver() {
     [[ -r /sys/module/amdgpu/parameters/nps_test_bdf &&
        -r /sys/module/amdgpu/parameters/nps_test_hive_reset ]] &&
@@ -140,11 +152,17 @@ check_module() {
     [[ $(modinfo -F depends "$m") == "$(modinfo -F depends amdgpu)" ]] || die "Module dependencies differ from stock: $m"
     modinfo -F parm "$m" | grep -q '^nps_test_bdf:' || die "Missing target parameter: $m"
     modinfo -F parm "$m" | grep -q '^nps_test_hive_reset:' || die "Missing hive reset parameter: $m"
+    if (( mask_modes )); then
+        modinfo -F parm "$m" | grep -q '^nps_test_mask_modes:' || die "Missing mode-masking parameter: $m"
+    fi
 }
 load_patched() {
+    local extra=()
+    if (( mask_modes )); then extra=(nps_test_mask_modes=1); fi
     modprobe -a "${dep_modules[@]}"
-    insmod "$1" nps_test_bdf="$target" nps_test_hive_reset=1
+    insmod "$1" nps_test_bdf="$target" nps_test_hive_reset=1 "${extra[@]}"
     configured_driver || die 'Loaded driver parameters do not match.'
+    mask_matches || die 'Loaded driver mode-masking setting does not match.'
 }
 # True if a kernel log file has an NPS-TEST line for the target with this text.
 # Log prefixes differ by driver version ("BDF: amdgpu: ..." vs "amdgpu BDF: ...").

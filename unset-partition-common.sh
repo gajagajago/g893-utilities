@@ -11,7 +11,7 @@ if [[ $index == --help || $index == -h ]]; then
     cat <<HELP
 Usage: sudo bash $script GPU_INDEX
 
-Undoes setup-${compute_mode,,}-nps4.sh on the physical GPU at GPU_INDEX (0-7, PCI-address
+Undoes setup-$label-nps4.sh on the physical GPU at GPU_INDEX (0-7, PCI-address
 order; 7=0000:f6:00.0). Steps, with every GPU idle:
   1. Under the patched driver, queue NPS1 for this GPU only.
   2. Unload; firmware applies the request for this GPU only.
@@ -87,7 +87,7 @@ if [[ $memory == NPS1 ]] && ! patched_loaded && [[ $compute == SPX ]]; then
 fi
 check_idle
 read_deps
-start_run_dir "gpu$index-${compute_mode,,}-unset"
+start_run_dir "gpu$index-$label-unset"
 
 if [[ $memory == NPS4 ]]; then
     module=$(find_module)

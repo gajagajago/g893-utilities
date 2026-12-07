@@ -31,8 +31,19 @@ if len(physical) != 8:
     raise SystemExit(f'Expected eight physical GPUs, found {len(physical)}')
 device = physical[int(index)]
 bdf = device.name  # e.g. 0000:f6:00.0
-compute = (device / 'current_compute_partition').read_text().strip()
-memory = (device / 'current_memory_partition').read_text().strip()
+
+
+def read_mode(name):
+    """A mode file; setup-unk-nps4.sh shows N/A to non-root, so ask sudo then."""
+    text = (device / name).read_text().strip()
+    if text == 'N/A':
+        text = subprocess.check_output(['sudo', '-n', 'cat', str(device / name)],
+                                       text=True).strip()
+    return text
+
+
+compute = read_mode('current_compute_partition')
+memory = read_mode('current_memory_partition')
 if compute not in PARTITIONS:
     raise SystemExit(f'GPU {index} ({bdf}) has unexpected compute mode {compute!r}')
 

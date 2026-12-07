@@ -1,0 +1,83 @@
+diff -ru a/amd/amdgpu/amdgpu_gfx.c b/amd/amdgpu/amdgpu_gfx.c
+--- a/amd/amdgpu/amdgpu_gfx.c
++++ b/amd/amdgpu/amdgpu_gfx.c
+@@ -1639,6 +1639,9 @@
+ 	if (amdgpu_in_reset(adev))
+ 		return -EPERM;
+ 
++	if (amdgpu_gmc_nps_test_mask_modes(adev))
++		return sysfs_emit(buf, "N/A\n");
++
+ 	mode = amdgpu_xcp_query_partition_mode(adev->xcp_mgr,
+ 					       AMDGPU_XCP_FL_NONE);
+ 
+diff -ru a/amd/amdgpu/amdgpu_gmc.c b/amd/amdgpu/amdgpu_gmc.c
+--- a/amd/amdgpu/amdgpu_gmc.c
++++ b/amd/amdgpu/amdgpu_gmc.c
+@@ -26,6 +26,7 @@
+ 
+ #include <linux/io-64-nonatomic-lo-hi.h>
+ #include <linux/moduleparam.h>
++#include <linux/capability.h>
+ #ifdef CONFIG_X86
+ #include <asm/hypervisor.h>
+ #endif
+@@ -55,6 +56,11 @@
+ MODULE_PARM_DESC(nps_test_hive_reset,
+ 		 "EXPERIMENTAL join the normal hive reset on every init; requires nps_test_bdf; default disabled");
+ 
++static bool amdgpu_nps_test_mask_modes;
++module_param_named(nps_test_mask_modes, amdgpu_nps_test_mask_modes, bool, 0444);
++MODULE_PARM_DESC(nps_test_mask_modes,
++		 "EXPERIMENTAL report the target's compute and memory modes as N/A to readers without CAP_SYS_ADMIN; requires nps_test_bdf; default disabled");
++
+ static bool amdgpu_gmc_nps_test_enabled(void)
+ {
+ 	return amdgpu_nps_test_bdf && amdgpu_nps_test_bdf[0];
+@@ -65,6 +71,15 @@
+ 	return !strcmp(pci_name(adev->pdev), amdgpu_nps_test_bdf);
+ }
+ 
++/* True if this read of the target's mode files should show N/A instead of
++ * the real mode. Root (CAP_SYS_ADMIN) and the driver itself still see it.
++ */
++bool amdgpu_gmc_nps_test_mask_modes(struct amdgpu_device *adev)
++{
++	return amdgpu_nps_test_mask_modes && amdgpu_gmc_nps_test_enabled() &&
++	       amdgpu_gmc_nps_test_target(adev) && !capable(CAP_SYS_ADMIN);
++}
++
+ bool amdgpu_gmc_is_pdb0_enabled(struct amdgpu_device *adev)
+ {
+ 	return adev->gmc.xgmi.connected_to_cpu || amdgpu_virt_xgmi_migrate_enabled(adev);
+@@ -1515,6 +1530,9 @@
+ 	if (amdgpu_in_reset(adev))
+ 		return -EPERM;
+ 
++	if (amdgpu_gmc_nps_test_mask_modes(adev))
++		return sysfs_emit(buf, "N/A\n");
++
+ 	mode = adev->gmc.gmc_funcs->query_mem_partition_mode(adev);
+ 	if ((mode >= ARRAY_SIZE(nps_desc)) ||
+ 	    (BIT(mode) & AMDGPU_ALL_NPS_MASK) != BIT(mode))
+@@ -1749,6 +1767,9 @@
+ 	    adev->gmc.xgmi.num_physical_nodes > 1) {
+ 		dev_warn(adev->dev,
+ 			 "NPS-TEST: participating in existing hive reset on init\n");
++		if (amdgpu_nps_test_mask_modes && amdgpu_gmc_nps_test_target(adev))
++			dev_warn(adev->dev,
++				 "NPS-TEST: compute and memory modes are shown as N/A to non-root readers (nps_test_mask_modes=1); root sees the real modes\n");
+ 		return true;
+ 	}
+ 
+diff -ru a/amd/amdgpu/amdgpu_gmc.h b/amd/amdgpu/amdgpu_gmc.h
+--- a/amd/amdgpu/amdgpu_gmc.h
++++ b/amd/amdgpu/amdgpu_gmc.h
+@@ -478,6 +478,7 @@
+ 					int nps_mode);
+ void amdgpu_gmc_prepare_nps_mode_change(struct amdgpu_device *adev);
+ bool amdgpu_gmc_need_reset_on_init(struct amdgpu_device *adev);
++bool amdgpu_gmc_nps_test_mask_modes(struct amdgpu_device *adev);
+ enum amdgpu_memory_partition
+ amdgpu_gmc_get_vf_memory_partition(struct amdgpu_device *adev);
+ enum amdgpu_memory_partition
