@@ -1,201 +1,167 @@
-# GPU7-only NPS experiment: prepared, not run
+# Per-GPU partitioning on the MI300X host
 
-**Historical preparation plan. The live experiment has now run. See
-[RESULTS.md](RESULTS.md) for the current state, v2 module, known failures, and
-corrected rollback procedure. Do not use the v1 module for mixed-NPS changes.**
+Scripts to put **one** physical GPU into CPX/NPS4 or QPX/NPS4 while the other
+seven stay SPX/NPS1.
 
-The patch and modules in this directory are an **unvalidated hardware experiment**.
-No test module has been installed or loaded, and no NPS request has been issued.
-Loading the module does not itself request an NPS change. A later sysfs/AMD SMI
-write queues the request; driver removal sends it to firmware.
+The installed AMDGPU driver can only change the memory mode (NPS) of all eight
+GPUs together, because they are linked as one XGMI hive. These scripts build a
+patched copy of the driver from the installed source, load it in place of the
+installed one, and use it to change just the chosen GPU. The patched driver
+lives in memory only: the installed driver, modprobe settings, and boot
+configuration are not changed, and a reboot loads the installed driver again.
 
-## Sources and scope
+## Current state (2026-12-07)
 
-- User checkout: `/tmp/amdgpu`, commit
-  `48f2f4486a8dc6122195fa8755b6a1a6ee2ad3e2` (Linux 7.1 development tree).
-- Build source: isolated copies of
-  `/usr/src/amdgpu-6.16.13-2341068.24.04`.
-- Build target: `6.8.0-138-generic`, the running host kernel.
-- Experimental target: physical PCI device `0000:f6:00.0` (host GPU7).
-- `upstream.patch`: change in the user checkout.
-- `dkms.patch`: the same change against pristine installed DKMS source.
-- Built test module: `patched/amd/amdgpu/amdgpu.ko`.
-- Baseline build: `baseline/amd/amdgpu/amdgpu.ko`.
-- Stock module backup: `stock-modules/`; decompressed stock AMDGPU: `stock-amdgpu.ko`.
-- `host-baseline.json`: read-only snapshot. At capture, GPU7 was CPX/NPS1;
-  the other seven GPUs were SPX/NPS1. These modes were not set by this preparation.
+- GPU 7 (`0000:f6:00.0`) is QPX/NPS4. The other seven GPUs are SPX/NPS1.
+  Together they show up as 11 logical GPUs (4 on GPU 7, 1 on each of the others).
+- The patched driver that is loaded was built in
+  `runs/gpu7-qpx-nps4-20261207T165756Z.GJxhwt/`. Keep that folder: the unset
+  script finds the patched driver there. It is owned by root.
 
-Only `amdgpu_gmc.c` is patched. The opt-in, read-only module parameter
-`nps_test_bdf=0000:f6:00.0` changes the request routing, not the shared XGMI
-reset/initialization path. It:
+## Requirements
 
-1. Queues NPS requests on the selected physical device instead of the hive.
-2. Rejects NPS requests on all other devices while the option is enabled.
-3. Checks the target again at the firmware-request boundary and logs the result.
-4. Avoids the hive-wide request path during removal.
-5. Cancels a pending request when the active mode is written back.
+- Kernel `6.8.0-149-generic` and driver source
+  `/usr/src/amdgpu-7.2.3-2428518.24.04` (AMDGPU 7.2.3). The scripts refuse to
+  run on any other kernel. After a kernel or driver update, update both paths
+  in `partition-lib.sh` and check that `v2-dkms.patch` still applies.
+- Kernel lockdown off (the patched driver is unsigned).
+- All eight GPUs idle: every run reloads the driver for the whole hive. The
+  scripts refuse to start while any GPU device is open.
+- The GPUs you are not changing must be SPX/NPS1.
+- A second SSH session and out-of-band console/power control, in case the
+  driver fails to initialize.
 
-Without this parameter (or with an empty string), the original behavior remains.
-An incorrect, nonempty BDF rejects all NPS changes instead of broadcasting.
-The option is experimental for this MI300X host; other GPU models are not validated.
+## GPU numbering
 
-## Offline validation
+Scripts take the physical GPU's position in PCI-address order:
 
-Both complete DKMS module builds succeeded. The patched build has the same
-warnings as the unmodified build; no added compile warnings were found.
-Kernel patch style and whitespace checks pass.
+| Index | PCI address  | Index | PCI address  |
+|-------|--------------|-------|--------------|
+| 0     | 0000:06:00.0 | 4     | 0000:86:00.0 |
+| 1     | 0000:16:00.0 | 5     | 0000:96:00.0 |
+| 2     | 0000:66:00.0 | 6     | 0000:e6:00.0 |
+| 3     | 0000:76:00.0 | 7     | 0000:f6:00.0 |
 
-`test_nps_routing.py` compiles the actual modified C functions with fake GPU and
-firmware interfaces. Twelve cases pass for each source version: normal behavior,
-empty parameter, target-only request, non-target rejection, cancellation,
-replacement, invalid modes, stale hive/other-device requests, bad selector,
-VF/APU rejection, firmware error propagation, and target-only rollback request.
-This does not exercise kernel locking, hardware, firmware, or XGMI operation.
+This matches the amd-smi index only while every GPU is in SPX mode.
 
-`module-validation.json` compares stock, baseline, and experimental AMDGPU modules.
-All 1,110 imported symbol CRCs and kernel vermagic match. There are no added or
-removed imports. This is an ABI prerequisite, not proof that the module will load
-or operate correctly. This Ubuntu kernel uses variable-length `__versions`
-records; the installed `modprobe --show-modversions` cannot parse them, so
-`prepare_artifacts.py` reads the format defined by the installed kernel headers.
-
-Secure Boot is disabled and kernel lockdown is `none`. The test module is unsigned.
-
-Re-run the offline routing checks:
+## Usage
 
 ```bash
-python3 /tmp/amdgpu-nps-test/test_nps_routing.py
+sudo bash setup-qpx-nps4.sh 7    # GPU 7 -> QPX/NPS4 (4 logical GPUs)
+sudo bash setup-cpx-nps4.sh 7    # GPU 7 -> CPX/NPS4 (8 logical GPUs)
+sudo bash unset-qpx-nps4.sh 7    # GPU 7 QPX/NPS4 -> SPX/NPS1, installed driver
+sudo bash unset-cpx-nps4.sh 7    # GPU 7 CPX/NPS4 -> SPX/NPS1, installed driver
+./docker-bind.py 7 [COMMAND ...] # container that sees only GPU 7's partitions
 ```
 
-To reproduce the DKMS build, copy pristine `/usr/src/...` into a NEW directory,
-apply `dkms.patch` with `patch -p1`, and run:
+Each script has `--help`. Setup options (pass with `sudo env NAME=value ...`):
+`GPU_WORK_ROOT` (build/log folder, default `runs/`) and `GPU_JOBS` (build
+parallelism, default 8). Unset accepts `GPU_MODULE=/path/to/amdgpu.ko` to name
+the patched driver explicitly.
 
-```bash
-make KERNELVER=6.8.0-138-generic num_cpu_cores=8
-```
+### What setup does
 
-Do not rerun this top-level build in an already configured tree: the vendor
-pre-build script rewrites source files. Incremental builds of the existing tree
-can use the kernel build directly:
+1. Checks the kernel, that all GPUs are idle, and that the driver allows the
+   chosen compute mode with NPS4.
+2. Copies the installed driver source into a new `runs/` folder, applies
+   `v2-dkms.patch`, and builds it (a few minutes).
+3. Unloads the installed driver and loads the patched one.
+4. Sets the GPU's compute mode (QPX or CPX) while it is still NPS1, then queues
+   NPS4 for that GPU only.
+5. Unloads the driver (firmware applies the NPS4 request to that GPU only) and
+   loads the patched driver again, which completes the change.
+6. Checks the final modes and the number of logical GPUs (7 + 4 for QPX,
+   7 + 8 for CPX).
 
-```bash
-make -j8 -C /lib/modules/6.8.0-138-generic/build \
-  M=/tmp/amdgpu-nps-test/patched TTM_NAME=amdttm SCHED_NAME=amd-sched
-```
+If the patched driver is already loaded and the GPU is already NPS4, setup only
+changes the compute mode, without a reload. Switching between QPX/NPS4 and
+CPX/NPS4 therefore needs no reload.
 
-## Live test gate
+### What unset does
 
-**Do not execute the following stages until the user authorizes the maintenance
-window.** Driver removal/reset affects the entire host GPU stack, even though
-the NPS firmware request will target GPU7 only. The experiment cannot promise
-that other GPUs' workloads keep running or that their compute modes survive a
-reload. Baseline compute modes must be explicitly restored afterward.
+1. Loads the patched driver if needed (found by matching builds in `runs/`).
+2. Queues NPS1 for that GPU only and unloads the driver; firmware applies it.
+3. Loads the patched driver again to complete the change. The installed driver
+   cannot do this step: it would leave the GPU half-initialized.
+4. Unloads the patched driver, loads the installed one, and sets the GPU to SPX.
 
-Before proceeding:
+### docker-bind.py
 
-- Reserve all eight GPUs; stop workloads, GPU containers, and GPU monitoring
-  processes through their owners. Do not blindly kill processes.
-- Confirm `/dev/kfd` and `/dev/dri/*` are not held open, including by other users.
-- Have an independent SSH session AND working out-of-band console/power control.
-- Save kernel logs, AMD SMI enumeration, active driver options, and fresh partition
-  states. Compare with `host-baseline.json`; stop on unexpected differences.
-- Check for pending NPS changes from earlier commands. Public sysfs reports the
-  active mode, not necessarily a queued hive request. If the existing driver has
-  an unknown pending request, do not treat its removal as harmless.
-- Inspect `modprobe --show-depends amdgpu` and applicable module options. Carry
-  required host-specific options into `insmod`; it does not read modprobe config.
-- Verify recovery artifacts survive reboot: `/tmp` may be cleared at boot.
-  Copy this experiment bundle to persistent storage before live testing. The
-  installed stock modules themselves are left untouched by this procedure.
+Starts the ROCm 7.2.4 container (`rocm/dev-ubuntu-24.04:7.2.4-complete`;
+override with `DOCKER_IMAGE`) with only the chosen GPU's partitions: 1 in SPX,
+2 in DPX, 4 in QPX, 8 in CPX. It stops if it finds a different number. This
+folder is mounted read-only at `/test`. With no command it opens `bash`.
 
-## Stage A: load the experimental module, without requesting NPS4
+## Test status
 
-Use the host, not Docker, for the first experiment. No module installation or
-initramfs update is required. First remove the stock module normally:
+| Script | Result |
+|--------|--------|
+| `setup-qpx-nps4.sh 7` | Works (2026-12-07): QPX/NPS4, 11 logical GPUs, firmware request went to GPU 7 only, clean kernel log. |
+| `unset-qpx-nps4.sh 7` | **Failed** (2026-12-07); see below. |
+| `setup-cpx-nps4.sh`, `unset-cpx-nps4.sh` | Not yet run live. |
+| `docker-bind.py` | Works on GPU 7 (QPX, 4 partitions) and GPU 0 (SPX, 1). |
 
-```bash
-sudo modprobe -r amdgpu
-```
+Only GPU 7 has been tested.
 
-If removal fails, stop and investigate; do not force-unload modules.
-Preload the stock dependencies, whose imported CRCs match the test module:
+## Known problems
 
-```bash
-sudo modprobe -a drm_display_helper amdkcl amdttm cec amd-sched video \
-  drm_suballoc_helper amddrm_exec i2c-algo-bit amdxcp amddrm_buddy \
-  amddrm_ttm_helper
-sudo insmod /tmp/amdgpu-nps-test/patched/amd/amdgpu/amdgpu.ko \
-  nps_test_bdf=0000:f6:00.0
-```
+**Unset can crash the driver.** On 2026-12-07, `unset-qpx-nps4.sh 7` got as far
+as firmware accepting the NPS1 request for GPU 7. On the following reload of
+the patched driver, GPU 6 (`0000:e6:00.0`) failed to initialize
+("SMU: No response"), so the reset that completes the change never ran.
+Unloading the driver after that hit a kernel crash (in
+`amdgpu_ras_mgr_sw_fini`), the driver was stuck mid-unload, and the host had to
+be rebooted. After the reboot all eight GPUs were SPX/NPS1 under the installed
+driver. Kernel log: `runs/gpu7-qpx-unset-20261207T164205Z.alSP93/oops-kernel.log`.
+The cause is not known, so treat returning a GPU to NPS1 as unproven.
 
-Verify `/sys/module/amdgpu/parameters/nps_test_bdf` and enumeration. All eight
-physical GPUs should still report NPS1. Inspect kernel logs before continuing.
-Re-query available accelerator/memory profiles; restore GPU7's CPX compute mode
-if needed, while the hive is idle. Keep all other workloads stopped throughout.
+**Copies between the partitioned GPU and the other GPUs may return wrong data.**
+In the earlier CPX/NPS4 test on driver 6.16.13, copying from GPU 7 to another
+GPU gave wrong data from the first 4 KiB boundary, while copies within GPU 7 and
+among the other seven GPUs were correct. This has not been retested on 7.2.3.
+Treat the partitioned GPU as an isolated device.
 
-## Stage B: queue and apply GPU7's request
+## Recovery
 
-Use the exact PCI address, since numerical indices and render nodes may change:
+- **Never force-unload the driver** (`rmmod -f`), and don't unbind PCI devices.
+- If a script stops after queuing a memory-mode request but before unloading,
+  it cancels the request automatically. Check the log for "Cancelled".
+- Each run's logs are in its `runs/` folder: `setup.log`, kernel logs from
+  each step, and the modes before and after.
+- If a driver reload leaves any GPU uninitialized (its compute mode reads
+  UNKNOWN, or the kernel log shows initialization errors), stop. Do not unload
+  or reload the driver again; save the kernel log and reboot through the
+  console. Then check that all eight GPUs are present and what modes they report
+  before running anything else.
+- `amd-smi reset -r` reloads the *installed* driver, not the patched one, so
+  don't use it while a GPU is in NPS4.
 
-```bash
-sudo amd-smi set --gpu 0000:f6:00.0 --memory-partition NPS4
-```
+## The patch
 
-Confirm the loaded driver still exposes the test parameter. Confirm a
-`NPS-TEST: queued per-device mode=4` message on `0000:f6:00.0`. Do not use
-`amd-smi reset -r` here, because its automatic reload would select the installed
-stock module rather than the staged experimental module.
+`v2-dkms.patch` changes only `amd/amdgpu/amdgpu_gmc.c` and adds two load
+options, both off by default:
 
-If aborting BEFORE removal, cancel the queued request by writing the still-active
-mode directly (AMD SMI may skip an unchanged-mode write):
+- `nps_test_bdf=<PCI address>`: memory-mode requests apply to that GPU only.
+  Requests on other GPUs are refused, and the firmware request is checked
+  again just before it is sent. Writing the current mode cancels a queued
+  request. Kernel log lines start with `NPS-TEST:`.
+- `nps_test_hive_reset=1`: on every load, all GPUs in the hive take part in the
+  shared reset that completes a memory-mode change. The installed driver
+  assumes all GPUs change together, so without this a single changed GPU is
+  left half-initialized.
 
-```bash
-printf 'NPS1\n' | sudo tee \
-  /sys/bus/pci/devices/0000:f6:00.0/current_memory_partition
-```
+`v2-upstream.patch` is the same change against a Linux kernel tree.
 
-Confirm `NPS-TEST: queued per-device mode=0`. Otherwise do not assume cancellation.
+## Files
 
-To apply, remove the experimental module normally, then repeat the dependency
-and `insmod` commands from Stage A. During removal, capture the firmware request
-and return value. Expected: exactly one NPS4 firmware request, for `0000:f6:00.0`,
-returning zero. Any request on a different PCI device is an abort condition.
-
-The following load still performs the original shared initialization/reset
-sequence. Firmware success alone is not proof of a working mixed configuration.
-
-## Stage C: evaluate
-
-Before any workloads, require all of the following:
-
-- GPU7 reports NPS4 and a compatible compute partition mode (intended: CPX).
-- The seven other physical GPUs remain NPS1.
-- All physical GPUs and expected logical partitions enumerate correctly.
-- No initialization, memory-map, RAS, GPU fault, or repeated reset errors appear.
-- Inspect compute modes on every GPU; reloads may reset them independently of NPS.
-
-Then, in increasing scope: allocation/host-copy/kernel correctness on each
-logical GPU; peer-copy data correctness between GPU7 partitions; peer-copy
-correctness across the physical XGMI links; finally sustained concurrent work.
-Record checksums and kernel/RAS logs, not just bandwidth. Recreate containers
-with the newly verified device mapping only after host validation succeeds.
-
-## Rollback
-
-If the experimental driver is operational in mixed mode, keep the test parameter
-enabled, queue NPS1 on GPU7, and verify the target-only log. Remove it normally
-to send that request, then load the installed stock driver with
-`sudo modprobe amdgpu`. Check every GPU's memory mode and restore the saved
-compute modes by PCI address (GPU7 CPX, the other seven SPX at original capture).
-
-If the driver cannot initialize, collect console logs and recover using the
-installed stock driver/known-good boot configuration, with reboot or power cycle
-as required. A reboot or restoring the stock module is NOT a guarantee that the
-NPS setting reverted. If stock initialization succeeds but mixed settings remain,
-a stock NPS1 request/reload uses the hive-wide path; the whole hive must remain
-reserved until all modes are verified. If firmware rejects the configuration or
-stock cannot initialize, vendor/platform recovery may be necessary.
-
-Do not use PCI unbind, forced module removal, or an unreviewed reset shortcut as
-part of this first test. No automated live-test script is provided intentionally;
-each stage requires inspecting its results before advancing.
+| File | Purpose |
+|------|---------|
+| `setup-{qpx,cpx}-nps4.sh`, `unset-{qpx,cpx}-nps4.sh` | Entry points; each sets the compute mode and runs a shared script. |
+| `setup-partition-common.sh`, `unset-partition-common.sh` | Shared setup and unset steps. |
+| `partition-lib.sh` | Shared checks and helpers; holds the kernel and driver source paths. |
+| `v2-dkms.patch`, `v2-upstream.patch` | The driver patch (see above). |
+| `docker-bind.py` | Container bound to one GPU's partitions. |
+| `check_gpu.cpp` | HIP correctness test: memory and kernel checks per logical GPU (`local`), copies between every pair (`peer`), concurrent load (`stress SECONDS`). Build with `hipcc check_gpu.cpp -o check_gpu`. It requires at least 8 logical GPUs, so it fails inside a QPX container. |
+| `snapshot.py` | Saves GPU modes and the GPU list to `<label>-state.json`. Its kernel-log step still reads a file from the old test that has been deleted. |
+| `test_nps_routing.py` | Offline test of the patched functions with fake hardware. Its source paths still point to deleted 6.16.13 copies, so it does not run as is. |
+| `runs/` | Build folders and logs, one per run (not in git). |
