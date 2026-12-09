@@ -8,7 +8,7 @@
  #ifdef CONFIG_X86
  #include <asm/hypervisor.h>
  #endif
-@@ -41,6 +42,27 @@
+@@ -43,6 +44,39 @@
  
  static const u64 four_gb = 0x100000000ULL;
  
@@ -16,7 +16,7 @@
 +static char *amdgpu_nps_test_bdf;
 +module_param_named(nps_test_bdf, amdgpu_nps_test_bdf, charp, 0444);
 +MODULE_PARM_DESC(nps_test_bdf,
-+		 "EXPERIMENTAL per-device NPS request for exact PCI BDF; blocks NPS changes on other GPUs; default disabled");
++		 "EXPERIMENTAL per-device NPS requests for a comma-separated list of exact PCI BDFs; blocks NPS changes on other GPUs; default disabled");
 +
 +static bool amdgpu_nps_test_hive_reset;
 +module_param_named(nps_test_hive_reset, amdgpu_nps_test_hive_reset, bool, 0444);
@@ -28,15 +28,27 @@
 +	return amdgpu_nps_test_bdf && amdgpu_nps_test_bdf[0];
 +}
 +
++/* True if this device's PCI name is one entry of the comma-separated list. */
 +static bool amdgpu_gmc_nps_test_target(struct amdgpu_device *adev)
 +{
-+	return !strcmp(pci_name(adev->pdev), amdgpu_nps_test_bdf);
++	const char *name = pci_name(adev->pdev);
++	const char *p = amdgpu_nps_test_bdf;
++	size_t len = strlen(name);
++
++	while (p && *p) {
++		if (!strncmp(p, name, len) && (p[len] == ',' || p[len] == '\0'))
++			return true;
++		p = strchr(p, ',');
++		if (p)
++			p++;
++	}
++	return false;
 +}
 +
  bool amdgpu_gmc_is_pdb0_enabled(struct amdgpu_device *adev)
  {
  	return adev->gmc.xgmi.connected_to_cpu || amdgpu_virt_xgmi_migrate_enabled(adev);
-@@ -1231,6 +1253,26 @@
+@@ -1437,6 +1471,26 @@
  	if (mode == UNKNOWN_MEMORY_PARTITION_MODE)
  		return -EINVAL;
  
@@ -63,7 +75,7 @@
  	if (mode == adev->gmc.gmc_funcs->query_mem_partition_mode(adev)) {
  		dev_info(
  			adev->dev,
-@@ -1395,6 +1437,8 @@
+@@ -1600,6 +1654,8 @@
  int amdgpu_gmc_request_memory_partition(struct amdgpu_device *adev,
  					int nps_mode)
  {
@@ -72,7 +84,7 @@
  	/* Not supported on VF devices and APUs */
  	if (amdgpu_sriov_vf(adev) || (adev->flags & AMD_IS_APU))
  		return -EOPNOTSUPP;
-@@ -1405,7 +1449,21 @@
+@@ -1610,7 +1666,21 @@
  		return -EINVAL;
  	}
  
@@ -95,7 +107,7 @@
  }
  
  static inline bool amdgpu_gmc_need_nps_switch_req(struct amdgpu_device *adev,
-@@ -1427,6 +1485,20 @@
+@@ -1632,6 +1702,20 @@
  		return;
  
  	cur_nps_mode = adev->gmc.gmc_funcs->query_mem_partition_mode(adev);
@@ -116,7 +128,7 @@
  	hive = amdgpu_get_xgmi_hive(adev);
  	if (hive) {
  		req_nps_mode = atomic_read(&hive->requested_nps_mode);
-@@ -1457,10 +1529,25 @@
+@@ -1662,10 +1746,25 @@
  
  bool amdgpu_gmc_need_reset_on_init(struct amdgpu_device *adev)
  {
