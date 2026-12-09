@@ -1,7 +1,8 @@
 # Helpers shared by setup-partition-common.sh and unset-partition-common.sh.
-# Sourced only; expects compute_mode (CPX or QPX) and index (0-7) to be set.
+# Sourced only; expects compute_mode (CPX or QPX) and gpu_list (comma-separated
+# physical GPU indexes 0-7, e.g. 0,1,2,3) to be set.
 # Optional from the wrapper: label (script/run-folder name, default the compute
-# mode) and mask_modes=1 (setup only: show the GPU's modes as N/A to non-root).
+# mode) and mask_modes=1 (show the partitioned GPUs' modes as N/A to non-root).
 set -Eeuo pipefail
 shopt -s nullglob
 export LC_ALL=C
@@ -11,42 +12,61 @@ validated_kernel=6.8.0-149-generic
 kernel=$(uname -r)
 run_dir=
 stage=preflight
-queued=0          # 1 while a memory-mode request is queued but not yet applied
-cancel_mode=      # the active mode to write back to cancel that request
+queued=()         # GPUs with a memory-mode request queued but not yet applied
+cancel_mode=      # the active mode to write back to cancel those requests
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
 case ${compute_mode:-} in
-    CPX) parts_per_gpu=8 ;;
-    QPX) parts_per_gpu=4 ;;
+    CPX) ;;
+    QPX) ;;
     *) echo 'Run one of the setup-*/unset-* wrappers, not this file.' >&2; exit 2 ;;
 esac
 label=${label:-${compute_mode,,}}
 mask_modes=${mask_modes:-0}
 
-# Physical GPUs in PCI-address order (the glob sorts under LC_ALL=C).
-init_target() {
-    local p
+valid_gpu_list() { [[ $1 =~ ^[0-7](,[0-7])*$ ]]; }
+
+# Physical GPUs in PCI-address order (the glob sorts under LC_ALL=C), and the
+# chosen ones: targets (PCI addresses, sorted, no duplicates), target_list
+# (the same joined by commas, as the driver option takes it), indexes, tag.
+init_targets() {
+    local p i
+    local -A seen=()
     physical=()
     for p in /sys/bus/pci/devices/*/current_memory_partition; do
         p=${p%/*}; physical+=("${p##*/}")
     done
     [[ ${#physical[@]} == 8 ]] || die "Expected eight physical GPUs with partition attributes, found ${#physical[@]}."
-    target=${physical[$index]}
-    sysfs=/sys/bus/pci/devices/$target
+    for i in ${gpu_list//,/ }; do seen[$i]=1; done
+    indexes=() targets=()
+    for i in 0 1 2 3 4 5 6 7; do
+        [[ -n ${seen[$i]:-} ]] || continue
+        indexes+=("$i"); targets+=("${physical[$i]}")
+    done
+    target_list=$(IFS=,; echo "${targets[*]}")
+    tag=$(IFS=-; echo "${indexes[*]}")
 }
+sysfs_of() { echo "/sys/bus/pci/devices/$1"; }
+memory_of() { cat "/sys/bus/pci/devices/$1/current_memory_partition"; }
+compute_of() { cat "/sys/bus/pci/devices/$1/current_compute_partition"; }
+in_list() {  # in_list BDF LIST...
+    local x=$1 y; shift
+    for y in "$@"; do [[ $x == "$y" ]] && return 0; done
+    return 1
+}
+join_list() { local IFS=,; echo "$*"; }
 
 on_exit() {
-    local rc=$?
+    local rc=$? bdf
     if (( rc != 0 )); then
         echo "Stopped during: $stage. Artifacts: ${run_dir:-not created}" >&2
-        if (( queued )) && [[ -r $sysfs/current_memory_partition ]] &&
-            [[ $(< "$sysfs/current_memory_partition") == "$cancel_mode" ]] &&
-            [[ -r /sys/module/amdgpu/parameters/nps_test_bdf ]] &&
-            [[ $(< /sys/module/amdgpu/parameters/nps_test_bdf) == "$target" ]]; then
-            printf '%s\n' "$cancel_mode" > "$sysfs/current_memory_partition" &&
-                echo "Cancelled the still-pending request on $target." >&2
-        fi
+        for bdf in "${queued[@]}"; do
+            if [[ $(memory_of "$bdf" 2>/dev/null) == "$cancel_mode" ]] && loaded_list_has "$bdf"; then
+                printf '%s\n' "$cancel_mode" > "$(sysfs_of "$bdf")/current_memory_partition" &&
+                    echo "Cancelled the still-pending request on $bdf." >&2
+            fi
+        done
         echo 'Do not force unload. See Recovery in README.md.' >&2
     fi
 }
@@ -56,57 +76,95 @@ preflight_common() {
     for tool in flock fuser make patch cp modinfo modprobe insmod dmesg grep tee awk; do
         command -v "$tool" >/dev/null || die "Missing command: $tool"
     done
-    # One lock for every GPU index and action: each run reloads the whole hive.
+    # One lock for every GPU and action: each run reloads the whole hive.
     exec 9>/run/lock/gpu-partition-setup.lock
     flock -n 9 || die 'Another GPU partition setup or unset is running.'
     [[ $kernel == "$validated_kernel" ]] || die "Unvalidated kernel: $kernel; rebuild/ABI review required."
 }
 
+param() { cat "/sys/module/amdgpu/parameters/$1" 2>/dev/null; }
 patched_loaded() { [[ -r /sys/module/amdgpu/parameters/nps_test_bdf ]]; }
-mask_loaded() {
-    [[ -r /sys/module/amdgpu/parameters/nps_test_mask_modes &&
-       $(< /sys/module/amdgpu/parameters/nps_test_mask_modes) == Y ]]
-}
+mask_loaded() { [[ $(param nps_test_mask_modes) == Y ]]; }
 # True if the loaded driver's mode masking is what this script wants.
 mask_matches() {
     if (( mask_modes )); then mask_loaded; else ! mask_loaded; fi
 }
-configured_driver() {
-    [[ -r /sys/module/amdgpu/parameters/nps_test_bdf &&
-       -r /sys/module/amdgpu/parameters/nps_test_hive_reset ]] &&
-    [[ $(< /sys/module/amdgpu/parameters/nps_test_bdf) == "$target" &&
-       $(< /sys/module/amdgpu/parameters/nps_test_hive_reset) == Y ]]
+# True if the patched driver is loaded with exactly this GPU list and the reset fix.
+configured_driver() {  # configured_driver LIST
+    [[ $(param nps_test_hive_reset) == Y && $(param nps_test_bdf) == "$1" ]]
 }
-check_modes() {
+# True if the loaded patched driver's GPU list includes this GPU.
+loaded_list_has() {
+    local list
+    list=$(param nps_test_bdf) || return 1
+    [[ ,$list, == *,$1,* ]]
+}
+# Partitioned GPUs (anything but SPX/NPS1) in PCI order, one per line.
+partitioned_gpus() {
+    local bdf
+    for bdf in "${physical[@]}"; do
+        [[ $(memory_of "$bdf") == NPS1 && $(compute_of "$bdf") == SPX ]] || echo "$bdf"
+    done
+}
+show_modes() {
+    local bdf
+    for bdf in "${physical[@]}"; do
+        printf '%s: %s/%s\n' "$bdf" "$(compute_of "$bdf")" "$(memory_of "$bdf")"
+    done
+}
+# Print all modes. GPUs named as arguments may be partitioned (SPX/CPX/QPX,
+# NPS1/NPS4); every other GPU must be SPX/NPS1.
+check_modes() {  # check_modes ALLOWED...
     local bdf compute memory
     for bdf in "${physical[@]}"; do
         [[ -r /sys/bus/pci/devices/$bdf/current_memory_partition ]] || die "$bdf lost its partition attributes."
-        memory=$(< "/sys/bus/pci/devices/$bdf/current_memory_partition")
-        compute=$(< "/sys/bus/pci/devices/$bdf/current_compute_partition")
+        memory=$(memory_of "$bdf")
+        compute=$(compute_of "$bdf")
         printf '%s: %s/%s\n' "$bdf" "$compute" "$memory"
-        if [[ $bdf == "$target" ]]; then
-            [[ $memory == NPS1 || $memory == NPS4 ]] || die "Unexpected memory mode on $target: $memory."
+        if in_list "$bdf" "$@"; then
+            [[ $memory == NPS1 || $memory == NPS4 ]] || die "Unexpected memory mode on $bdf: $memory."
             [[ $compute == SPX || $compute == CPX || $compute == QPX ]] ||
-                die "Unexpected compute mode on $target: $compute."
+                die "Unexpected compute mode on $bdf: $compute."
         else
             [[ $memory == NPS1 && $compute == SPX ]] ||
-                die "Unexpected modes on $bdf; refusing changes. Roll back other GPUs first (see README.md)."
+                die "$bdf is $compute/$memory but is not in the GPU list; include it in the list or unset it first."
         fi
     done
 }
-# Logical GPUs that KFD exposes: total, and those on the target's PCI bus.
-count_partitions() {
-    local node domain location want_domain want_bus total=0 mine=0
-    want_domain=$((16#${target%%:*}))
-    want_bus=$((16#$(cut -d: -f2 <<< "$target")))
+# Logical GPUs that KFD exposes on this GPU's PCI bus, or on all GPUs for "all".
+count_partitions() {  # count_partitions BDF|all
+    local node domain location want_domain= want_bus= n=0
+    if [[ $1 != all ]]; then
+        want_domain=$((16#${1%%:*}))
+        want_bus=$((16#$(cut -d: -f2 <<< "$1")))
+    fi
     for node in /sys/class/kfd/kfd/topology/nodes/*; do
         [[ $(< "$node/gpu_id") == 0 ]] && continue
-        domain=$(awk '$1 == "domain" {print $2}' "$node/properties")
-        location=$(awk '$1 == "location_id" {print $2}' "$node/properties")
-        total=$((total + 1))
-        (( domain == want_domain && (location >> 8) == want_bus )) && mine=$((mine + 1))
+        if [[ $1 != all ]]; then
+            domain=$(awk '$1 == "domain" {print $2}' "$node/properties")
+            location=$(awk '$1 == "location_id" {print $2}' "$node/properties")
+            (( domain == want_domain && (location >> 8) == want_bus )) || continue
+        fi
+        n=$((n + 1))
     done
-    echo "$total $mine"
+    echo "$n"
+}
+# Partitions each compute mode gives one physical MI300X (8 XCDs).
+parts_of() {
+    case $1 in SPX) echo 1 ;; DPX) echo 2 ;; QPX) echo 4 ;; CPX) echo 8 ;; *) echo 0 ;; esac
+}
+# Each GPU must show the partition count of its compute mode; so must the total.
+check_counts() {
+    local bdf want n total=0
+    for bdf in "${physical[@]}"; do
+        want=$(parts_of "$(compute_of "$bdf")")
+        n=$(count_partitions "$bdf")
+        [[ $n == "$want" ]] || die "Expected $want logical GPUs on $bdf, found $n."
+        total=$((total + want))
+    done
+    n=$(count_partitions all)
+    [[ $n == "$total" ]] || die "Expected $total logical GPUs in total, found $n."
+    echo "Logical GPUs: $total total"
 }
 check_idle() {
     local devices=(/dev/kfd /dev/dri/card* /dev/dri/renderD*) rc
@@ -118,16 +176,47 @@ check_idle() {
         [[ $rc == 1 ]] || die "Device-use check failed ($rc)."
     fi
 }
-# Set the target's compute mode through the same driver handler amd-smi uses.
-set_compute() {
-    local mode=$1
-    [[ $(< "$sysfs/current_compute_partition") == "$mode" ]] && return 0
+# Set a GPU's compute mode through the same driver handler amd-smi uses.
+set_compute() {  # set_compute BDF MODE
+    local bdf=$1 mode=$2 sysfs
+    sysfs=$(sysfs_of "$bdf")
+    [[ $(compute_of "$bdf") == "$mode" ]] && return 0
     check_idle
     grep -qw "$mode" "$sysfs/available_compute_partition" ||
-        die "$target does not offer $mode: $(< "$sysfs/available_compute_partition")"
-    echo "Setting $target compute mode to $mode."
+        die "$bdf does not offer $mode: $(< "$sysfs/available_compute_partition")"
+    echo "Setting $bdf compute mode to $mode."
     printf '%s\n' "$mode" > "$sysfs/current_compute_partition"
-    [[ $(< "$sysfs/current_compute_partition") == "$mode" ]] || die "$target did not enter $mode."
+    [[ $(compute_of "$bdf") == "$mode" ]] || die "$bdf did not enter $mode."
+}
+# Queue a memory-mode request on each GPU; firmware gets them at driver removal.
+# Direct sysfs write uses the same driver handler as AMD SMI, without its prompt.
+queue_memory() {  # queue_memory MODE CANCEL_MODE BDF...
+    local mode=$1 bdf; cancel_mode=$2; shift 2
+    check_idle
+    for bdf in "$@"; do
+        queued+=("$bdf")
+        printf '%s\n' "$mode" > "$(sysfs_of "$bdf")/current_memory_partition"
+    done
+    dmesg --color=never > "$run_dir/queued-kernel.log"
+    for bdf in "$@"; do
+        has_log "$bdf" "$run_dir/queued-kernel.log" "queued per-device mode=${mode#NPS}" ||
+            die "Missing queue log for $bdf."
+    done
+}
+# Unload the driver, which sends the queued requests to firmware.
+send_requests() {
+    modprobe -r amdgpu
+    queued=()
+    dmesg --color=never > "$run_dir/request-kernel.log"
+}
+# After the reload: each GPU is in MODE and firmware reported success.
+check_requests() {  # check_requests MODE BDF...
+    local mode=$1 bdf; shift
+    for bdf in "$@"; do
+        [[ $(memory_of "$bdf") == "$mode" ]] || die "$bdf did not enter $mode."
+        has_log "$bdf" "$run_dir/request-kernel.log" "firmware request $mode returned 0" ||
+            die "Missing firmware success log for $bdf."
+    done
 }
 # Modules AMDGPU needs, by name, from the installed driver's dependency list.
 read_deps() {
@@ -144,6 +233,8 @@ read_deps() {
     done <<< "$deps"
     (( ${#dep_modules[@]} )) || die 'Could not read the AMDGPU dependency list.'
 }
+# True if a built module takes a GPU list (v3 patch), not just one GPU (v2).
+module_takes_list() { modinfo -F parm "$1" 2>/dev/null | grep -q '^nps_test_bdf:.*comma-separated'; }
 # Basic checks that a built module is the patched driver for this kernel.
 check_module() {
     local m=$1
@@ -156,18 +247,19 @@ check_module() {
         modinfo -F parm "$m" | grep -q '^nps_test_mask_modes:' || die "Missing mode-masking parameter: $m"
     fi
 }
-load_patched() {
+load_patched() {  # load_patched MODULE LIST
     local extra=()
     if (( mask_modes )); then extra=(nps_test_mask_modes=1); fi
+    [[ $2 != *,* ]] || module_takes_list "$1" || die "Module takes only one GPU (old v2 build): $1"
     modprobe -a "${dep_modules[@]}"
-    insmod "$1" nps_test_bdf="$target" nps_test_hive_reset=1 "${extra[@]}"
-    configured_driver || die 'Loaded driver parameters do not match.'
+    insmod "$1" nps_test_bdf="$2" nps_test_hive_reset=1 "${extra[@]}"
+    configured_driver "$2" || die 'Loaded driver parameters do not match.'
     mask_matches || die 'Loaded driver mode-masking setting does not match.'
 }
-# True if a kernel log file has an NPS-TEST line for the target with this text.
+# True if a kernel log file has an NPS-TEST line for this GPU with this text.
 # Log prefixes differ by driver version ("BDF: amdgpu: ..." vs "amdgpu BDF: ...").
-has_log() {
-    grep -F "$target: " "$1" | grep -F "NPS-TEST: $2"
+has_log() {  # has_log BDF FILE TEXT
+    grep -F "$1: " "$2" | grep -F "NPS-TEST: $3"
 }
 start_run_dir() {
     mkdir -p "${GPU_WORK_ROOT:-$base/runs}"
@@ -175,5 +267,5 @@ start_run_dir() {
     exec > >(tee -a "$run_dir/setup.log") 2>&1
     echo "Log directory: $run_dir"
     dmesg --color=never > "$run_dir/before-kernel.log"
-    check_modes > "$run_dir/before-modes.txt"
+    show_modes > "$run_dir/before-modes.txt"
 }
