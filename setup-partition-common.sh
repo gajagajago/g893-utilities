@@ -93,7 +93,12 @@ mode_allows_nps4() {  # mode_allows_nps4 BDF MODE
     (( ok ))
 }
 
+# A listed GPU left half-initialized (e.g. the installed driver was loaded after
+# a single-GPU memory-mode change) is allowed here: the patched reload below
+# runs the shared reset that finishes it. It must be healthy after that reload.
+allow_unknown=1
 check_modes "${targets[@]}"
+allow_unknown=0
 # Without a reload only if the loaded patched driver has exactly this list and
 # the wanted masking, and every listed GPU is already NPS4.
 if configured_driver "$target_list" && mask_matches && all_nps4; then

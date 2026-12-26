@@ -178,6 +178,15 @@ from one group.
   before running anything else.
 - `amd-smi reset -r` reloads the *installed* driver, not the patched one, so
   don't use it while a GPU is in NPS4.
+- **While the patched driver is loaded, change memory modes only through these
+  scripts.** `amd-smi set --memory-partition` on one GPU queues a single-GPU
+  request; if the driver is then reloaded with `modprobe amdgpu` (the installed
+  driver), firmware applies the request but the installed driver never runs the
+  reset that completes it, and the GPU is left half-initialized: its compute mode
+  reads UNKNOWN and it has no usable partitions. This happened to GPU 7 on
+  2026-12-26. To recover, run a setup script with that GPU in the list: setup
+  accepts a listed GPU whose compute mode is UNKNOWN, and its first reload of the
+  patched driver runs the shared reset that finishes the pending change.
 
 ## The patch
 

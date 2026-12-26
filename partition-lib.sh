@@ -14,6 +14,8 @@ run_dir=
 stage=preflight
 queued=()         # GPUs with a memory-mode request queued but not yet applied
 cancel_mode=      # the active mode to write back to cancel those requests
+allow_unknown=0   # 1: listed GPUs may be half-initialized (compute mode UNKNOWN)
+log_since=0       # kernel time (s) before the current requests; older log lines are ignored
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
@@ -123,8 +125,12 @@ check_modes() {  # check_modes ALLOWED...
         printf '%s: %s/%s\n' "$bdf" "$compute" "$memory"
         if in_list "$bdf" "$@"; then
             [[ $memory == NPS1 || $memory == NPS4 ]] || die "Unexpected memory mode on $bdf: $memory."
-            [[ $compute == SPX || $compute == CPX || $compute == QPX ]] ||
-                die "Unexpected compute mode on $bdf: $compute."
+            if [[ $compute == UNKNOWN ]] && (( allow_unknown )); then
+                echo "  $bdf is half-initialized (compute mode UNKNOWN); the patched driver's reload should finish its pending change."
+            else
+                [[ $compute == SPX || $compute == CPX || $compute == QPX ]] ||
+                    die "Unexpected compute mode on $bdf: $compute."
+            fi
         else
             [[ $memory == NPS1 && $compute == SPX ]] ||
                 die "$bdf is $compute/$memory but is not in the GPU list; include it in the list or unset it first."
@@ -193,6 +199,7 @@ set_compute() {  # set_compute BDF MODE
 queue_memory() {  # queue_memory MODE CANCEL_MODE BDF...
     local mode=$1 bdf; cancel_mode=$2; shift 2
     check_idle
+    log_since=$(awk '{print $1 - 2}' /proc/uptime)  # margin for clock differences
     for bdf in "$@"; do
         queued+=("$bdf")
         printf '%s\n' "$mode" > "$(sysfs_of "$bdf")/current_memory_partition"
@@ -256,10 +263,11 @@ load_patched() {  # load_patched MODULE LIST
     configured_driver "$2" || die 'Loaded driver parameters do not match.'
     mask_matches || die 'Loaded driver mode-masking setting does not match.'
 }
-# True if a kernel log file has an NPS-TEST line for this GPU with this text.
+# True if a kernel log file has an NPS-TEST line for this GPU with this text,
+# written after log_since (the saved logs hold earlier runs' lines too).
 # Log prefixes differ by driver version ("BDF: amdgpu: ..." vs "amdgpu BDF: ...").
 has_log() {  # has_log BDF FILE TEXT
-    grep -F "$1: " "$2" | grep -F "NPS-TEST: $3"
+    awk -F'[][]' -v t="$log_since" '$2 + 0 > t' "$2" | grep -F "$1: " | grep -F "NPS-TEST: $3"
 }
 start_run_dir() {
     mkdir -p "${GPU_WORK_ROOT:-$base/runs}"
